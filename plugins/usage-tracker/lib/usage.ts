@@ -28,10 +28,61 @@ export interface UsageCost {
   limitUsdCents: number;
 }
 
+export interface UsageResetCreditItem {
+  expiresAt: string | null;
+  kind?: "weekly" | "grant" | "credit";
+}
+
 export interface UsageResetCredits {
   availableCount: number;
+  nextExpiresAt?: string | null;
+  credits?: UsageResetCreditItem[];
+  canConsume?: boolean;
+  hostId?: string | null;
   /** Set when the count belongs to a login this server cannot spend from. */
   readOnly?: boolean;
+}
+
+/** Normalizes ISO-8601 strings or Unix epoch (sec/ms) into an ISO-8601 UTC string if strictly in the future. */
+export function parseFutureIsoTimestamp(
+  raw: unknown,
+  nowMs: number = Date.now(),
+): string | null {
+  let ms: number;
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    ms = raw < 1e12 ? raw * 1000 : raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "") return null;
+    if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+      const num = Number(trimmed);
+      if (!Number.isFinite(num) || num <= 0) return null;
+      ms = num < 1e12 ? num * 1000 : num;
+    } else {
+      ms = Date.parse(trimmed);
+    }
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(ms) || ms <= nowMs) return null;
+  return new Date(ms).toISOString();
+}
+
+export function earliestFutureIsoTimestamp(
+  items: readonly UsageResetCreditItem[],
+): string | null {
+  let earliestMs = Infinity;
+  let earliestIso: string | null = null;
+  for (const item of items) {
+    if (item.expiresAt == null) continue;
+    const ms = Date.parse(item.expiresAt);
+    if (Number.isFinite(ms) && ms < earliestMs) {
+      earliestMs = ms;
+      earliestIso = new Date(ms).toISOString();
+    }
+  }
+  return earliestIso;
 }
 
 export interface RawUsageWindow {
@@ -204,9 +255,13 @@ export interface ResetReading {
   /** Null when the source does not name the account; it then belongs to the first row. */
   email: string | null;
   availableCount: number;
+  nextExpiresAt?: string | null;
+  credits?: UsageResetCreditItem[];
+  canConsume?: boolean;
+  hostId?: string | null;
 }
 
-/** Adds read-only reset counts to rows of one provider that have none yet, matched by account email. */
+/** Adds reset credits to rows of one provider that have none yet, matched by account email. */
 export function withReadOnlyResetCredits(
   snapshot: UsageSnapshot,
   providerId: ProviderId,
@@ -224,9 +279,17 @@ export function withReadOnlyResetCredits(
         ? index === 0
         : email?.toLowerCase() === candidate.email.toLowerCase(),
     );
-    return reading === undefined
-      ? null
-      : { availableCount: reading.availableCount, readOnly: true };
+    if (reading === undefined) return null;
+    const base: UsageResetCredits = {
+      availableCount: reading.availableCount,
+      ...(reading.nextExpiresAt !== undefined ? { nextExpiresAt: reading.nextExpiresAt } : {}),
+      ...(reading.credits !== undefined ? { credits: reading.credits } : {}),
+      ...(reading.hostId !== undefined ? { hostId: reading.hostId } : {}),
+    };
+    if (reading.canConsume === true) {
+      return { ...base, canConsume: true };
+    }
+    return { ...base, readOnly: true };
   };
   return {
     ...snapshot,

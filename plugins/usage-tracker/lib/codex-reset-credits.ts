@@ -1,6 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface, type Interface } from "node:readline";
 import { z } from "zod";
+import {
+  earliestFutureIsoTimestamp,
+  parseFutureIsoTimestamp,
+  type UsageResetCreditItem,
+} from "./usage.ts";
 
 const APP_SERVER_TIMEOUT_MS = 15_000;
 const CODEX_EXECUTABLE = process.env.CODEX_BIN?.trim() || "codex";
@@ -14,8 +19,15 @@ const resetCreditCountSchema = z.preprocess(
 const rateLimitResetCreditsSchema = z
   .object({
     availableCount: resetCreditCountSchema,
+    credits: z.array(z.record(z.string(), z.unknown())).nullable().optional(),
   })
   .passthrough();
+
+export interface CodexResetCreditsInfo {
+  availableCount: number;
+  nextExpiresAt: string | null;
+  credits: UsageResetCreditItem[];
+}
 
 const accountRateLimitsResponseSchema = z
   .object({
@@ -177,17 +189,47 @@ function runCodexAppServerRequest(
   });
 }
 
+export function normalizeCodexResetCreditsInfo(
+  result: unknown,
+  nowMs: number = Date.now(),
+): CodexResetCreditsInfo | null {
+  const parsed = accountRateLimitsResponseSchema.safeParse(result);
+  if (!parsed.success) return null;
+  const block = parsed.data.rateLimitResetCredits;
+  if (block == null) return null;
+  const credits: UsageResetCreditItem[] = [];
+  for (const entry of block.credits ?? []) {
+    const rawExpiry =
+      entry.expiresAt ??
+      entry.expires_at ??
+      entry.expirationTime ??
+      entry.expiration_time ??
+      entry.expiresAtMs;
+    const expiresAt = parseFutureIsoTimestamp(rawExpiry, nowMs);
+    if (expiresAt !== null) {
+      credits.push({ expiresAt, kind: "credit" });
+    }
+  }
+  return {
+    availableCount: block.availableCount,
+    nextExpiresAt: earliestFutureIsoTimestamp(credits),
+    credits,
+  };
+}
+
 export function normalizeCodexResetCreditsResponse(
   result: unknown,
 ): number | null {
-  const parsed = accountRateLimitsResponseSchema.safeParse(result);
-  if (!parsed.success) return null;
-  return parsed.data.rateLimitResetCredits?.availableCount ?? null;
+  return normalizeCodexResetCreditsInfo(result)?.availableCount ?? null;
+}
+
+export async function readCodexResetCreditsInfo(): Promise<CodexResetCreditsInfo | null> {
+  const result = await runCodexAppServerRequest("account/rateLimits/read");
+  return normalizeCodexResetCreditsInfo(result);
 }
 
 export async function readCodexResetCredits(): Promise<number | null> {
-  const result = await runCodexAppServerRequest("account/rateLimits/read");
-  return normalizeCodexResetCreditsResponse(result);
+  return (await readCodexResetCreditsInfo())?.availableCount ?? null;
 }
 
 export type CodexResetConsumptionOutcome =

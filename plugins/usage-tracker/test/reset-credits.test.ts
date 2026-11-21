@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  normalizeCodexResetCreditsInfo,
   normalizeCodexResetCreditsResponse,
 } from "../lib/codex-reset-credits.ts";
 import {
@@ -110,4 +111,25 @@ test("an unnamed reading belongs to the first row only", () => {
     availableCount: 1,
     readOnly: true,
   });
+});
+
+test("extracts earliest future expiry across ISO, unix seconds, unix ms, ignoring past/invalid", () => {
+  const now = Date.parse("2026-11-21T12:00:00Z");
+  const info = normalizeCodexResetCreditsInfo(
+    {
+      rateLimitResetCredits: {
+        availableCount: 3,
+        credits: [
+          { expiresAt: "2026-11-20T00:00:00Z" },
+          { expires_at: 1795564800 },
+          { expirationTime: Date.parse("2026-11-24T09:00:00Z") },
+          { expiresAt: "not-a-date" },
+        ],
+      },
+    },
+    now,
+  );
+  assert.equal(info?.availableCount, 3);
+  assert.equal(info?.nextExpiresAt, "2026-11-24T09:00:00.000Z");
+  assert.equal(info?.credits.length, 2);
 });
