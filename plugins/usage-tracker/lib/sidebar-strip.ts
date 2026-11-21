@@ -459,15 +459,20 @@ function resetSection(
   const section = element("div", "usage-tracker-sidebar__resets");
   const heading = element("div", "usage-tracker-sidebar__reset-heading");
   const count = provider.resetCredits?.availableCount ?? null;
+  const nextExpiresAt = provider.resetCredits?.nextExpiresAt ?? null;
   heading.append(element("span", undefined, "Usage resets"));
   section.append(heading);
 
+  const expiryNote =
+    nextExpiresAt !== null && !Number.isNaN(Date.parse(nextExpiresAt))
+      ? ` · expires ${new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(new Date(nextExpiresAt))}`
+      : "";
   const summary = element(
     "p",
     "usage-tracker-sidebar__reset-summary",
     count === null
       ? "Reset availability unavailable."
-      : formatResetCredits(count),
+      : `${formatResetCredits(count)}${expiryNote}`,
   );
   section.append(summary);
 

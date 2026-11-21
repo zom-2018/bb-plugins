@@ -52,7 +52,15 @@ test("reads Codex resets on each connected machine and caches them", async () =>
   const result = await sources.apply(snapshot);
   assert.deepEqual(
     result.providers[0]!.accounts?.map((row) => row.resetCredits),
-    [null, { availableCount: 2, readOnly: true }],
+    [
+      null,
+      {
+        availableCount: 2,
+        nextExpiresAt: null,
+        hostId: "h1",
+        canConsume: true,
+      },
+    ],
   );
   assert.deepEqual([...calls].sort(), ["h1", "h2"]);
 

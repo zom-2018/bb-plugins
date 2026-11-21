@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   consumeCodexRateLimitResetCredit,
   readCodexAccountEmail,
-  readCodexResetCredits,
+  readCodexResetCreditsInfo,
 } from "./lib/codex-reset-credits.ts";
 import { readClaudeUsageFromKeychain } from "./lib/claude-keychain-usage.ts";
 import {
@@ -35,12 +35,34 @@ const costSchema = z
   })
   .strict();
 
+const resetCreditItemSchema = z
+  .object({
+    expiresAt: z.string().nullable(),
+    kind: z.enum(["weekly", "grant", "credit"]).optional(),
+  })
+  .strict();
+
 const resetCreditsSchema = z
   .object({
     availableCount: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    nextExpiresAt: z.string().nullable().optional(),
+    credits: z.array(resetCreditItemSchema).optional(),
+    canConsume: z.boolean().optional(),
+    hostId: z.string().nullable().optional(),
     readOnly: z.boolean().optional(),
   })
   .strict();
+
+const resetTargetInputSchema = z.union([
+  z.null(),
+  z
+    .object({
+      providerId: z.literal("codex"),
+      hostId: z.string().nullable().optional(),
+      accountEmail: z.string().nullable().optional(),
+    })
+    .strict(),
+]);
 
 const usageWindowSchema = z
   .object({
@@ -150,7 +172,7 @@ export const usageRpcContract = defineRpcContract({
       .strict(),
   },
   prepareReset: {
-    input: z.null(),
+    input: resetTargetInputSchema,
     output: resetPrepareResultSchema,
   },
   selectAccount: {
@@ -247,9 +269,13 @@ export default function plugin(bb: BbPluginApi) {
     },
   });
 
-  const resetGate = createResetActionGate(consumeCodexRateLimitResetCredit);
-
   const resetSources = createResetSources(bb);
+  const resetGate = createResetActionGate(async (idempotencyKey, target) => {
+    if (target.hostId != null && target.hostId !== "") {
+      return resetSources.consumeCodexOn(target.hostId, idempotencyKey);
+    }
+    return consumeCodexRateLimitResetCredit(idempotencyKey);
+  });
 
   let lastKnownCodexResetCount: number | null = null;
   let lastKnownCodexAccountEmail: string | null = null;
@@ -305,7 +331,8 @@ export default function plugin(bb: BbPluginApi) {
         ) && !poolOwnsProvider(await routedAccounts, "codex");
       if (codexIsAvailable) {
         try {
-          lastKnownCodexResetCount = await readCodexResetCredits();
+          const info = await readCodexResetCreditsInfo();
+          lastKnownCodexResetCount = info?.availableCount ?? null;
         } catch {
           bb.log.warn("Codex usage reset availability could not be loaded.");
         }
@@ -315,16 +342,26 @@ export default function plugin(bb: BbPluginApi) {
         lastKnownCodexAccountEmail = null;
       }
       resetGate.setAvailableCount(lastKnownCodexResetCount);
-      return resetSources.apply(
+      const enriched = await resetSources.apply(
         withCodexResetCredits(
           { ...snapshot, providers },
           lastKnownCodexResetCount,
           lastKnownCodexAccountEmail,
         ),
       );
+      const codexProvider = enriched.providers.find((p) => p.id === "codex");
+      for (const account of codexProvider?.accounts ?? []) {
+        if (account.resetCredits?.hostId) {
+          resetGate.setTargetCount(
+            `codex:host:${account.resetCredits.hostId}`,
+            account.resetCredits.availableCount,
+          );
+        }
+      }
+      return enriched;
     },
-    prepareReset(): ResetPrepareResult {
-      return resetGate.prepare();
+    prepareReset(target): ResetPrepareResult {
+      return resetGate.prepare(target);
     },
     async consumeReset({ confirmationToken }) {
       return {

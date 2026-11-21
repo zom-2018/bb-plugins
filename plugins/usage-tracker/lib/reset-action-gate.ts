@@ -21,26 +21,45 @@ export type ResetPrepareResult =
       message: string;
     };
 
+export interface ResetTarget {
+  providerId: "codex";
+  hostId?: string | null;
+  accountEmail?: string | null;
+}
+
 export interface ResetActionGate {
   setAvailableCount(availableCount: number | null): void;
-  prepare(): ResetPrepareResult;
+  setTargetCount(targetKey: string, availableCount: number | null): void;
+  prepare(target?: ResetTarget | null): ResetPrepareResult;
   consume(confirmationToken: string): Promise<
     ResetConsumptionOutcome | "confirmation-invalid" | "confirmation-expired"
   >;
 }
 
 interface ResetAttempt {
+  targetKey: string;
+  target: ResetTarget;
   idempotencyKey: string;
   expiresAtMs: number;
   result?: ResetConsumptionOutcome;
   inFlight?: Promise<ResetConsumptionOutcome>;
 }
 
+export function resetTargetKey(target?: ResetTarget | null): string {
+  if (target == null || target.hostId == null || target.hostId === "") {
+    return "local";
+  }
+  return `codex:host:${target.hostId}`;
+}
+
 export function createResetActionGate(
-  consumeReset: (idempotencyKey: string) => Promise<ResetConsumptionOutcome>,
+  consumeReset: (
+    idempotencyKey: string,
+    target: ResetTarget,
+  ) => Promise<ResetConsumptionOutcome>,
   now: () => number = Date.now,
 ): ResetActionGate {
-  let availableCount: number | null = null;
+  const counts = new Map<string, number | null>();
   const attempts = new Map<string, ResetAttempt>();
 
   const pruneAttempts = (timestamp: number): void => {
@@ -51,21 +70,41 @@ export function createResetActionGate(
     }
   };
 
-  return {
-    setAvailableCount(nextAvailableCount) {
-      availableCount = nextAvailableCount;
-      if (nextAvailableCount === null) {
-        for (const [token, attempt] of attempts) {
-          if (attempt.inFlight === undefined && attempt.result === undefined) {
-            attempts.delete(token);
-          }
+  const setTargetCount = (
+    targetKey: string,
+    nextAvailableCount: number | null,
+  ): void => {
+    counts.set(targetKey, nextAvailableCount);
+    if (nextAvailableCount === null) {
+      for (const [token, attempt] of attempts) {
+        if (
+          attempt.targetKey === targetKey &&
+          attempt.inFlight === undefined &&
+          attempt.result === undefined
+        ) {
+          attempts.delete(token);
         }
       }
+    }
+  };
+
+  return {
+    setAvailableCount(nextAvailableCount) {
+      setTargetCount("local", nextAvailableCount);
     },
 
-    prepare() {
+    setTargetCount,
+
+    prepare(target) {
       const timestamp = Math.trunc(now());
       pruneAttempts(timestamp);
+      const normalizedTarget: ResetTarget = target ?? {
+        providerId: "codex",
+        hostId: null,
+        accountEmail: null,
+      };
+      const targetKey = resetTargetKey(target);
+      const availableCount = counts.get(targetKey) ?? null;
       if (availableCount === null) {
         return {
           outcome: "unavailable",
@@ -89,6 +128,8 @@ export function createResetActionGate(
       const expiresAtMs = timestamp + RESET_CONFIRMATION_TTL_MS;
       const confirmationToken = randomBytes(32).toString("base64url");
       attempts.set(confirmationToken, {
+        targetKey,
+        target: normalizedTarget,
         idempotencyKey: randomUUID(),
         expiresAtMs,
       });
@@ -111,8 +152,8 @@ export function createResetActionGate(
       if (attempt.result !== undefined) return attempt.result;
       if (attempt.inFlight !== undefined) return attempt.inFlight;
 
-      availableCount = null;
-      const request = consumeReset(attempt.idempotencyKey);
+      counts.set(attempt.targetKey, null);
+      const request = consumeReset(attempt.idempotencyKey, attempt.target);
       attempt.inFlight = request;
       try {
         const result = await request;
