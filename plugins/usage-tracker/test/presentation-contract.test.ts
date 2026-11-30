@@ -16,6 +16,17 @@ test("keeps Grok and OpenCode independently configurable", () => {
   assert.match(server, /label: "Enable OpenCode"/u);
 });
 
+test("reads OpenCode Go only when OpenCode is enabled and applies it before the other providers", () => {
+  assert.match(
+    server,
+    /preferences\.enableOpenCode\s*\?\s*readOpenCodeGo\(\)\.catch\(\(\) => null\)\s*:\s*Promise\.resolve\(null\)/u,
+  );
+  assert.match(
+    server,
+    /const snapshot = applyOpenCodeGoUsage\(loadedSnapshot, openCodeGo\)/u,
+  );
+});
+
 test("emits semantic severity for compact, rail, and detail presentation", () => {
   assert.match(source, /button\.dataset\.level = usageLevel/u);
   assert.match(source, /rail\.dataset\.level = usageLevel/u);
@@ -76,4 +87,23 @@ test("shows reported credits as readable expanded-detail metadata", () => {
 
 test("lifts the footer clip so the open details card stays visible", () => {
   assert.match(styles, /\[data-sidebar="collapsible-body"\]:has\(\.usage-tracker-sidebar__details\) \{\s*clip-path: none;/u);
+});
+
+test("renders detail window reset metadata via formatResetTime", () => {
+  assert.match(source, /formatResetTime,/u);
+  const detailWindowRowSource = source.match(
+    /function detailWindowRow\([\s\S]*?\n\}/u,
+  )?.[0];
+  assert.ok(
+    detailWindowRowSource,
+    "detailWindowRow must exist in sidebar-strip.ts",
+  );
+  assert.match(
+    detailWindowRowSource,
+    /element\(\s*"span",\s*"usage-tracker-sidebar__reset",\s*window === null \? "No limit reported" : formatResetTime\(window\),\s*\)/u,
+  );
+  assert.doesNotMatch(
+    detailWindowRowSource,
+    /formatResetTime\(\s*window\.resetsAt\s*\)/u,
+  );
 });

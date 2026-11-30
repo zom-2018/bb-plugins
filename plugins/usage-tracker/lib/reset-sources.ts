@@ -1,4 +1,9 @@
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
 import {
   readClaudeResetCreditsInfo,
   type ClaudeResetCreditsInfo,
@@ -6,8 +11,9 @@ import {
 import type { CodexResetConsumptionOutcome } from "./codex-reset-credits.ts";
 import { hostContract } from "./host-contract.ts";
 import { withTimeout } from "./pooled-usage.ts";
-import { cachedReader } from "./reset-reader.ts";
+import { cachedReader, type CachedReaderPersistence } from "./reset-reader.ts";
 import {
+  classifyUsageWindowKind,
   earliestFutureIsoTimestamp,
   parseFutureIsoTimestamp,
   withReadOnlyResetCredits,
@@ -20,6 +26,44 @@ const CODEX_RESET_CACHE_MS = 60_000;
 // Claude rate-limits its usage endpoint for minutes at a time, so a miss is retried slowly.
 const CLAUDE_RESET_CACHE_MS = 10 * 60_000;
 const CLAUDE_RESET_RETRY_MS = 2 * 60_000;
+
+const persistedClaudeResetSchema = z.object({
+  availableCount: z.number().int().min(0),
+  nextExpiresAt: z.string().nullable(),
+  credits: z.array(
+    z.object({
+      expiresAt: z.string().nullable(),
+      kind: z.enum(["weekly", "grant", "credit"]).optional(),
+    }),
+  ),
+  hasWeeklyReset: z.boolean(),
+});
+
+function claudeResetCachePath(): string {
+  const configDir = process.env.CLAUDE_CONFIG_DIR?.trim() || path.join(os.homedir(), ".claude");
+  const key = createHash("sha256").update(configDir).digest("hex").slice(0, 12);
+  return path.join(os.homedir(), ".cache", "bb-usage-tracker", `claude-resets-${key}.json`);
+}
+
+function claudeResetCachePersistence(): CachedReaderPersistence<ClaudeResetCreditsInfo> {
+  return {
+    async load() {
+      const raw = await readFile(claudeResetCachePath(), "utf8").catch(() => null);
+      if (raw === null) return null;
+      try {
+        const parsed = persistedClaudeResetSchema.safeParse(JSON.parse(raw));
+        return parsed.success ? parsed.data : null;
+      } catch {
+        return null;
+      }
+    },
+    async save(value) {
+      const cachePath = claudeResetCachePath();
+      await mkdir(path.dirname(cachePath), { recursive: true });
+      await writeFile(cachePath, JSON.stringify(value), "utf8");
+    },
+  };
+}
 
 export function applyClaudeWeeklyExpiryFallback(
   info: ClaudeResetCreditsInfo,
@@ -83,6 +127,7 @@ export function createResetSources(bb: Pick<BbPluginApi, "hosts" | "sdk">) {
     CLAUDE_RESET_CACHE_MS,
     Date.now,
     CLAUDE_RESET_RETRY_MS,
+    claudeResetCachePersistence(),
   );
 
   return {
@@ -100,7 +145,8 @@ export function createResetSources(bb: Pick<BbPluginApi, "hosts" | "sdk">) {
       ]);
       const claudeProvider = snapshot.providers.find((p) => p.id === "claudeCode");
       const claudeWeeklyResetsAt =
-        claudeProvider?.windows.find((w) => w.kind === "weekly")?.resetsAt ?? null;
+        claudeProvider?.windows.find((w) => classifyUsageWindowKind(w) === "weekly")?.resetsAt ??
+        null;
       const resolvedClaude =
         claudeInfo === null
           ? null

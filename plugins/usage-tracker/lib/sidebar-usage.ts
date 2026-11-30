@@ -1,5 +1,6 @@
 import {
   clampPercent,
+  classifyUsageWindowKind,
   formatCurrencyAmount,
   formatUsedPercent,
   providerStatusLabel,
@@ -64,7 +65,15 @@ export function averageProviderUsage(
 /** One overview row per account; a provider with at most one account stays one row. */
 export function accountUsageRows(provider: ProviderUsage): ProviderUsage[] {
   const accounts = provider.accounts ?? [];
-  if (accounts.length <= 1) return [provider];
+  if (accounts.length <= 1) {
+    const singleResetCredits =
+      provider.resetCredits != null
+        ? provider.resetCredits
+        : accounts[0]?.resetCredits;
+    return singleResetCredits != null && provider.resetCredits == null
+      ? [{ ...provider, resetCredits: singleResetCredits }]
+      : [provider];
+  }
   return accounts.map((account) => ({
     ...provider,
     name: `${provider.name} · ${account.accountEmail ?? account.label}`,
@@ -108,26 +117,6 @@ export function highestSidebarUsagePrimary(
   return highest;
 }
 
-function isFiveHourLabel(label: string): boolean {
-  const normalized = label.toLowerCase();
-  return (
-    normalized.includes("five") ||
-    normalized.includes("5 hour") ||
-    normalized.includes("5-hour") ||
-    normalized.includes("current session")
-  );
-}
-
-function isWeeklyLabel(label: string): boolean {
-  const normalized = label.toLowerCase();
-  return (
-    normalized.includes("week") ||
-    normalized.includes("seven day") ||
-    normalized.includes("7 day") ||
-    normalized.includes("7-day")
-  );
-}
-
 function isCodexProWithoutFiveHourLimit(
   provider: ProviderUsage,
   windows: SidebarUsageWindows,
@@ -144,21 +133,17 @@ function isCodexProWithoutFiveHourLimit(
 export function sidebarUsageWindows(
   provider: ProviderUsage,
 ): SidebarUsageWindows {
-  const matching = (
-    predicate: (window: { label: string; kind?: string }) => boolean,
-  ) => {
-    const candidates = provider.windows.filter((window) => predicate(window));
+  const matching = (target: "five-hour" | "weekly") => {
+    const candidates = provider.windows.filter(
+      (window) => classifyUsageWindowKind(window) === target,
+    );
     return (provider.id === "antigravity"
       ? [...candidates].sort((a, b) => b.usedPercent - a.usedPercent)
       : candidates)[0] ?? null;
   };
   return {
-    fiveHour: matching(
-      (window) => window.kind === "five-hour" || isFiveHourLabel(window.label),
-    ),
-    weekly: matching(
-      (window) => window.kind === "weekly" || isWeeklyLabel(window.label),
-    ),
+    fiveHour: matching("five-hour"),
+    weekly: matching("weekly"),
   };
 }
 
@@ -365,9 +350,48 @@ export function sidebarUsagePrimarySummary(
   );
 }
 
+function withLastKnownResetCredits(
+  merged: ProviderUsage,
+  previous: ProviderUsage,
+): ProviderUsage {
+  let next = merged;
+  if (next.resetCredits == null && previous.resetCredits != null) {
+    next = { ...next, resetCredits: previous.resetCredits };
+  }
+  if (next.accounts !== undefined && previous.accounts !== undefined) {
+    let accountsChanged = false;
+    const accounts = next.accounts.map((account) => {
+      if (account.resetCredits != null) return account;
+      const prevAccount = previous.accounts?.find(
+        (candidate) =>
+          candidate.id === account.id ||
+          (account.accountEmail !== null &&
+            candidate.accountEmail?.toLowerCase() === account.accountEmail.toLowerCase()),
+      );
+      if (prevAccount?.resetCredits != null) {
+        accountsChanged = true;
+        return { ...account, resetCredits: prevAccount.resetCredits };
+      }
+      return account;
+    });
+    if (accountsChanged) {
+      next = { ...next, accounts };
+    }
+  }
+  return next;
+}
+
+/** A window whose reset is in the past is a finished period: its percentage is no longer current. */
+function hasReset(window: UsageWindow, nowMs: number): boolean {
+  if (window.resetsAt === null) return false;
+  const resetMs = Date.parse(window.resetsAt);
+  return Number.isFinite(resetMs) && resetMs <= nowMs;
+}
+
 export function mergeLastKnownWindows(
   current: ProviderUsage,
   previous: ProviderUsage | undefined,
+  nowMs: number = Date.now(),
 ): ProviderUsage {
   if (previous === undefined) return current;
   // A healthy DeepSeek reading is complete: an empty window list means no
@@ -380,9 +404,11 @@ export function mergeLastKnownWindows(
     return current;
   }
   if (previous.windows.length === 0) {
-    return current.balance === undefined && previous.balance !== undefined
-      ? { ...current, balance: previous.balance }
-      : current;
+    const withBalance =
+      current.balance === undefined && previous.balance !== undefined
+        ? { ...current, balance: previous.balance }
+        : current;
+    return withLastKnownResetCredits(withBalance, previous);
   }
 
   const currentPair = sidebarUsageWindows(current);
@@ -410,13 +436,20 @@ export function mergeLastKnownWindows(
 
   const currentLabels = new Set(windows.map((window) => window.label));
   for (const window of previous.windows) {
-    if (handledPrevious.has(window) || currentLabels.has(window.label)) continue;
+    if (
+      handledPrevious.has(window) ||
+      currentLabels.has(window.label) ||
+      hasReset(window, nowMs)
+    ) {
+      continue;
+    }
     windows.push(window);
     currentLabels.add(window.label);
   }
 
-  if (current.balance === undefined && previous.balance !== undefined) {
-    return { ...current, windows, balance: previous.balance };
-  }
-  return { ...current, windows };
+  const withBalance =
+    current.balance === undefined && previous.balance !== undefined
+      ? { ...current, windows, balance: previous.balance }
+      : { ...current, windows };
+  return withLastKnownResetCredits(withBalance, previous);
 }

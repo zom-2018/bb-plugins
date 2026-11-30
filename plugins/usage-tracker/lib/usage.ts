@@ -125,6 +125,40 @@ export interface UsageWindow {
   kind?: "five-hour" | "daily" | "weekly" | "custom";
 }
 
+function isFiveHourLabel(label: string): boolean {
+  const normalized = label.toLowerCase();
+  return (
+    normalized.includes("five") ||
+    normalized.includes("5 hour") ||
+    normalized.includes("5-hour") ||
+    normalized.includes("current session")
+  );
+}
+
+function isWeeklyLabel(label: string): boolean {
+  const normalized = label.toLowerCase();
+  return (
+    normalized.includes("week") ||
+    normalized.includes("seven day") ||
+    normalized.includes("7 day") ||
+    normalized.includes("7-day")
+  );
+}
+
+export function classifyUsageWindowKind(
+  window: Pick<UsageWindow, "label" | "kind">,
+): "five-hour" | "weekly" | "other" {
+  if (window.kind !== undefined) {
+    if (window.kind === "five-hour" || window.kind === "weekly") {
+      return window.kind;
+    }
+    return "other";
+  }
+  if (isFiveHourLabel(window.label)) return "five-hour";
+  if (isWeeklyLabel(window.label)) return "weekly";
+  return "other";
+}
+
 export type UsageLevel = "normal" | "warning" | "critical";
 
 /** One account served by the Account Pooler plugin. */
@@ -210,22 +244,38 @@ export function dedupeByAccountEmail<T>(
   return kept;
 }
 
+export interface CodexResetCreditsInput {
+  availableCount: number;
+  nextExpiresAt?: string | null;
+  credits?: UsageResetCreditItem[];
+  canConsume?: boolean;
+}
+
 function resetCreditsForCount(
-  availableCount: number | null,
+  input: number | CodexResetCreditsInput | null,
 ): UsageResetCredits | null {
-  if (availableCount === null) return null;
+  if (input === null) return null;
+  const availableCount = typeof input === "number" ? input : input.availableCount;
   if (!Number.isSafeInteger(availableCount) || availableCount < 0) {
     throw new TypeError("Reset credit counts must be non-negative integers");
   }
-  return { availableCount };
+  if (typeof input === "number") {
+    return { availableCount };
+  }
+  return {
+    availableCount,
+    ...(input.nextExpiresAt !== undefined ? { nextExpiresAt: input.nextExpiresAt } : {}),
+    ...(input.credits !== undefined ? { credits: input.credits } : {}),
+    canConsume: input.canConsume ?? true,
+  };
 }
 
 export function withCodexResetCredits(
   snapshot: UsageSnapshot,
-  availableCount: number | null,
+  resetInfo: number | CodexResetCreditsInput | null,
   accountEmail: string | null = null,
 ): UsageSnapshot {
-  const resetCredits = resetCreditsForCount(availableCount);
+  const resetCredits = resetCreditsForCount(resetInfo);
   return {
     ...snapshot,
     providers: snapshot.providers.map((provider) => {
@@ -273,12 +323,28 @@ export function withReadOnlyResetCredits(
     index: number,
     current: UsageResetCredits | null | undefined,
   ): UsageResetCredits | null => {
-    if (current != null) return current;
     const reading = readings.find((candidate) =>
       candidate.email === null
         ? index === 0
         : email?.toLowerCase() === candidate.email.toLowerCase(),
     );
+    if (current != null) {
+      if (reading === undefined) return current;
+      const nextExpiresAt = current.nextExpiresAt ?? reading.nextExpiresAt;
+      const credits =
+        current.credits !== undefined && current.credits.length > 0
+          ? current.credits
+          : (reading.credits ?? current.credits);
+      const hostId = current.hostId ?? reading.hostId;
+      const canConsume = current.canConsume ?? reading.canConsume;
+      return {
+        ...current,
+        ...(nextExpiresAt !== undefined ? { nextExpiresAt } : {}),
+        ...(credits !== undefined ? { credits } : {}),
+        ...(hostId !== undefined ? { hostId } : {}),
+        ...(canConsume !== undefined ? { canConsume } : {}),
+      };
+    }
     if (reading === undefined) return null;
     const base: UsageResetCredits = {
       availableCount: reading.availableCount,
@@ -301,12 +367,16 @@ export function withReadOnlyResetCredits(
           resetCredits: creditFor(provider.accountEmail, 0, provider.resetCredits),
         };
       }
+      const updatedAccounts = provider.accounts.map((account, index) => ({
+        ...account,
+        resetCredits: creditFor(account.accountEmail, index, account.resetCredits),
+      }));
       return {
         ...provider,
-        accounts: provider.accounts.map((account, index) => ({
-          ...account,
-          resetCredits: creditFor(account.accountEmail, index, account.resetCredits),
-        })),
+        ...(updatedAccounts.length === 1
+          ? { resetCredits: updatedAccounts[0]!.resetCredits }
+          : {}),
+        accounts: updatedAccounts,
       };
     }),
   };
@@ -500,13 +570,36 @@ export function formatResetCredits(availableCount: number): string {
   return `${availableCount} reset${availableCount === 1 ? "" : "s"} available`;
 }
 
+const RELATIVE_WEEKLY_WINDOW_MS = 48 * 60 * 60 * 1000;
+
 export function formatResetTime(
-  value: string | null,
+  input: string | null | Pick<UsageWindow, "resetsAt" | "label" | "kind">,
   locale?: string,
+  nowMs = Date.now(),
 ): string {
+  if (input === null) return "Reset unavailable";
+  const value = typeof input === "string" ? input : input.resetsAt;
   if (value === null) return "Reset unavailable";
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "Reset unavailable";
+  const targetMs = date.getTime();
+  if (Number.isNaN(targetMs)) return "Reset unavailable";
+
+  if (typeof input !== "string") {
+    const windowKind = classifyUsageWindowKind(input);
+    const diffMs = targetMs - nowMs;
+    if (
+      windowKind === "five-hour" ||
+      (windowKind === "weekly" && diffMs < RELATIVE_WEEKLY_WINDOW_MS)
+    ) {
+      const totalMinutes = Math.max(0, Math.floor(diffMs / 60_000));
+      const hours = Math.floor(totalMinutes / 60);
+      const minutes = totalMinutes % 60;
+      return hours > 0
+        ? `Resets in ${hours}h ${minutes}m`
+        : `Resets in ${minutes}m`;
+    }
+  }
+
   return `Resets ${new Intl.DateTimeFormat(locale, {
     weekday: "short",
     hour: "numeric",

@@ -55,6 +55,7 @@ test("applyClaudeWeeklyExpiryFallback uses weekly window resetsAt when juniper_t
       hasWeeklyReset: true,
     },
     "2026-11-26T03:00:00.000Z",
+    Date.parse("2026-11-20T00:00:00.000Z"),
   );
   assert.equal(result.nextExpiresAt, "2026-11-26T03:00:00.000Z");
   assert.equal(result.credits[0]?.expiresAt, "2026-11-26T03:00:00.000Z");

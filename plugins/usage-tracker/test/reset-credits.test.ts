@@ -133,3 +133,140 @@ test("extracts earliest future expiry across ISO, unix seconds, unix ms, ignorin
   assert.equal(info?.nextExpiresAt, "2026-11-24T09:00:00.000Z");
   assert.equal(info?.credits.length, 2);
 });
+
+test("preserves full Codex reset metadata including nextExpiresAt, credits, and canConsume", () => {
+  const account = (email: string) => ({
+    id: email,
+    label: email,
+    status: "ok" as const,
+    accountEmail: email,
+    planLabel: null,
+    message: null,
+    observedAt: null,
+    windows: [],
+  });
+  const base = normalizeUsage(
+    { codex: { status: "ok", accountEmail: "a@x.io", planLabel: null, windows: [] } },
+    { id: null, name: null },
+    new Date(0),
+  );
+  const codex = base.providers.find((provider) => provider.id === "codex")!;
+  const snapshot = {
+    ...base,
+    providers: [{ ...codex, accounts: [account("a@x.io"), account("b@x.io")] }],
+  };
+  const enriched = withCodexResetCredits(
+    snapshot,
+    {
+      availableCount: 3,
+      nextExpiresAt: "2026-12-10T22:00:00.000Z",
+      credits: [
+        { expiresAt: "2026-12-10T22:00:00.000Z", kind: "credit" },
+        { expiresAt: "2027-01-15T00:00:00.000Z", kind: "credit" },
+      ],
+    },
+    "a@x.io",
+  );
+  assert.deepEqual(enriched.providers[0]?.accounts?.[0]?.resetCredits, {
+    availableCount: 3,
+    nextExpiresAt: "2026-12-10T22:00:00.000Z",
+    credits: [
+      { expiresAt: "2026-12-10T22:00:00.000Z", kind: "credit" },
+      { expiresAt: "2027-01-15T00:00:00.000Z", kind: "credit" },
+    ],
+    canConsume: true,
+  });
+  assert.equal(enriched.providers[0]?.accounts?.[1]?.resetCredits, null);
+});
+
+test("backfills missing reset metadata onto an existing local entry without overriding availableCount", () => {
+  const account = (email: string) => ({
+    id: email,
+    label: email,
+    status: "ok" as const,
+    accountEmail: email,
+    planLabel: null,
+    message: null,
+    observedAt: null,
+    windows: [],
+  });
+  const base = normalizeUsage(
+    { codex: { status: "ok", accountEmail: "a@x.io", planLabel: null, windows: [] } },
+    { id: null, name: null },
+    new Date(0),
+  );
+  const codex = base.providers.find((provider) => provider.id === "codex")!;
+  const snapshot = {
+    ...base,
+    providers: [{ ...codex, accounts: [account("a@x.io")] }],
+  };
+  const local = withCodexResetCredits(snapshot, 3, "a@x.io");
+  const merged = withReadOnlyResetCredits(local, "codex", [
+    {
+      email: "a@x.io",
+      availableCount: 9,
+      nextExpiresAt: "2026-12-10T22:00:00.000Z",
+      credits: [{ expiresAt: "2026-12-10T22:00:00.000Z", kind: "credit" }],
+      canConsume: true,
+      hostId: "host-local",
+    },
+  ]);
+  assert.deepEqual(merged.providers[0]?.accounts?.[0]?.resetCredits, {
+    availableCount: 3,
+    nextExpiresAt: "2026-12-10T22:00:00.000Z",
+    credits: [{ expiresAt: "2026-12-10T22:00:00.000Z", kind: "credit" }],
+    canConsume: true,
+    hostId: "host-local",
+  });
+});
+
+test("exposes resetCredits on the rendered row when provider.accounts has length 1", () => {
+  const base = normalizeUsage(
+    { "claude-code": { status: "ok", accountEmail: "solo@x.io", planLabel: "Max", windows: [] } },
+    { id: null, name: null },
+    new Date(0),
+  );
+  const claude = base.providers.find((provider) => provider.id === "claudeCode")!;
+  const snapshot = {
+    ...base,
+    providers: [
+      {
+        ...claude,
+        accounts: [
+          {
+            id: "solo",
+            label: "Solo",
+            status: "ok" as const,
+            accountEmail: "solo@x.io",
+            planLabel: "Max",
+            message: null,
+            observedAt: null,
+            windows: [],
+          },
+        ],
+      },
+    ],
+  };
+
+  const merged = withReadOnlyResetCredits(snapshot, "claudeCode", [
+    {
+      email: null,
+      availableCount: 2,
+      nextExpiresAt: "2026-12-10T22:00:00.000Z",
+      credits: [{ expiresAt: "2026-12-10T22:00:00.000Z", kind: "grant" }],
+      canConsume: false,
+    },
+  ]);
+
+  const expectedResetCredits = {
+    availableCount: 2,
+    nextExpiresAt: "2026-12-10T22:00:00.000Z",
+    credits: [{ expiresAt: "2026-12-10T22:00:00.000Z", kind: "grant" }],
+    readOnly: true,
+  };
+  assert.deepEqual(merged.providers[0]?.resetCredits, expectedResetCredits);
+  const rows = accountUsageRows(merged.providers[0]!);
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0]?.resetCredits, expectedResetCredits);
+  assert.equal(totalResetCredits(rows), 2);
+});

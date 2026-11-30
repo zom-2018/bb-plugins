@@ -4,6 +4,7 @@ import {
   consumeCodexRateLimitResetCredit,
   readCodexAccountEmail,
   readCodexResetCreditsInfo,
+  type CodexResetCreditsInfo,
 } from "./lib/codex-reset-credits.ts";
 import { readClaudeUsageFromKeychain } from "./lib/claude-keychain-usage.ts";
 import {
@@ -16,6 +17,7 @@ import { getCachedAntigravityUsage } from "./lib/antigravity-probe.ts";
 import { createResetActionGate, type ResetPrepareResult } from "./lib/reset-action-gate.ts";
 import { PROVIDER_IDS, withCodexResetCredits } from "./lib/usage.ts";
 import { createResetSources } from "./lib/reset-sources.ts";
+import { applyOpenCodeGoUsage, createOpenCodeGoReader } from "./lib/opencode-go-usage.ts";
 import {
   loadPoolAccountRecords,
   poolOwnsProvider,
@@ -270,6 +272,7 @@ export default function plugin(bb: BbPluginApi) {
   });
 
   const resetSources = createResetSources(bb);
+  const readOpenCodeGo = createOpenCodeGoReader();
   const resetGate = createResetActionGate(async (idempotencyKey, target) => {
     if (target.hostId != null && target.hostId !== "") {
       return resetSources.consumeCodexOn(target.hostId, idempotencyKey);
@@ -277,7 +280,7 @@ export default function plugin(bb: BbPluginApi) {
     return consumeCodexRateLimitResetCredit(idempotencyKey);
   });
 
-  let lastKnownCodexResetCount: number | null = null;
+  let lastKnownCodexResetInfo: CodexResetCreditsInfo | null = null;
   let lastKnownCodexAccountEmail: string | null = null;
 
   bb.rpc.register(usageRpcContract, {
@@ -297,7 +300,7 @@ export default function plugin(bb: BbPluginApi) {
         process.env.DEEPSEEK_API_KEY,
       );
       const deepSeekBudget = parseDeepSeekBudget(preferences.deepSeekBudget);
-      const [snapshot, deepSeek] = await Promise.all([
+      const [loadedSnapshot, deepSeek, openCodeGo] = await Promise.all([
         loadUsageSnapshot(
           bb.sdk,
           new Date(),
@@ -314,7 +317,11 @@ export default function plugin(bb: BbPluginApi) {
               budget: deepSeekBudget,
             })
           : Promise.resolve(null),
+        preferences.enableOpenCode
+          ? readOpenCodeGo().catch(() => null)
+          : Promise.resolve(null),
       ]);
+      const snapshot = applyOpenCodeGoUsage(loadedSnapshot, openCodeGo);
       const providers = [
         ...snapshot.providers.filter(
           (provider) =>
@@ -331,21 +338,20 @@ export default function plugin(bb: BbPluginApi) {
         ) && !poolOwnsProvider(await routedAccounts, "codex");
       if (codexIsAvailable) {
         try {
-          const info = await readCodexResetCreditsInfo();
-          lastKnownCodexResetCount = info?.availableCount ?? null;
+          lastKnownCodexResetInfo = await readCodexResetCreditsInfo();
         } catch {
           bb.log.warn("Codex usage reset availability could not be loaded.");
         }
         lastKnownCodexAccountEmail = await readCodexAccountEmail().catch(() => null);
       } else {
-        lastKnownCodexResetCount = null;
+        lastKnownCodexResetInfo = null;
         lastKnownCodexAccountEmail = null;
       }
-      resetGate.setAvailableCount(lastKnownCodexResetCount);
+      resetGate.setAvailableCount(lastKnownCodexResetInfo?.availableCount ?? null);
       const enriched = await resetSources.apply(
         withCodexResetCredits(
           { ...snapshot, providers },
-          lastKnownCodexResetCount,
+          lastKnownCodexResetInfo,
           lastKnownCodexAccountEmail,
         ),
       );
@@ -370,7 +376,7 @@ export default function plugin(bb: BbPluginApi) {
     },
     async selectAccount({ providerId, accountId }) {
       if (providerId === "codex") {
-        lastKnownCodexResetCount = null;
+        lastKnownCodexResetInfo = null;
         resetGate.setAvailableCount(null);
       }
       await switchPoolAccount(providerId, accountId);

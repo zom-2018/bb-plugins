@@ -7,6 +7,7 @@ import {
 } from "../lib/load-usage.ts";
 import {
   clampPercent,
+  classifyUsageWindowKind,
   formatCost,
   formatFetchedAt,
   formatResetTime,
@@ -14,6 +15,7 @@ import {
   normalizeUsage,
   providerStatusLabel,
   usageLevel,
+  type ProviderUsage,
   type RawProviderUsage,
   type RawUsageResponse,
 } from "../lib/usage.ts";
@@ -930,6 +932,69 @@ test("keeps additional last-known windows without stale duplicates", () => {
 
 });
 
+test("mergeLastKnownWindows preserves provider and per-account resetCredits when fresh snapshot omits them", () => {
+  const weekly = {
+    label: "Weekly limit",
+    usedPercent: 30,
+    barPercent: 30,
+    resetsAt: "2026-11-30T03:00:00.000Z",
+    cost: null,
+  };
+  const savedResetCredits = {
+    availableCount: 2,
+    nextExpiresAt: "2026-11-30T03:00:00.000Z",
+    credits: [
+      { expiresAt: "2026-11-30T03:00:00.000Z", kind: "weekly" as const },
+      { expiresAt: "2026-12-10T22:00:00.000Z", kind: "grant" as const },
+    ],
+    readOnly: true,
+  };
+  const previous = {
+    id: "claudeCode" as const,
+    name: "Claude Code",
+    status: "ok" as const,
+    accountEmail: "a@example.com",
+    planLabel: "Max",
+    message: null,
+    windows: [weekly],
+    resetCredits: savedResetCredits,
+    accounts: [
+      {
+        id: "acc-1",
+        label: "Primary",
+        status: "ok" as const,
+        accountEmail: "a@example.com",
+        planLabel: "Max",
+        message: null,
+        observedAt: null,
+        windows: [weekly],
+        resetCredits: savedResetCredits,
+      },
+    ],
+  };
+
+  // Fresh snapshot has windows (or empty windows) but resetCredits is omitted (e.g. during 429).
+  const freshWithoutResets = {
+    ...previous,
+    resetCredits: undefined,
+    accounts: [
+      {
+        ...previous.accounts[0]!,
+        resetCredits: null,
+      },
+    ],
+  };
+  const merged = mergeLastKnownWindows(freshWithoutResets, previous);
+  assert.deepEqual(merged.resetCredits, savedResetCredits);
+  assert.deepEqual(merged.accounts?.[0]?.resetCredits, savedResetCredits);
+
+  // Also preserves resetCredits when previous.windows is empty.
+  const previousEmptyWindows = { ...previous, windows: [] };
+  const mergedEmptyWindows = mergeLastKnownWindows(freshWithoutResets, previousEmptyWindows);
+  assert.deepEqual(mergedEmptyWindows.resetCredits, savedResetCredits);
+  assert.deepEqual(mergedEmptyWindows.accounts?.[0]?.resetCredits, savedResetCredits);
+});
+
 test("reads usage from every connected machine and skips offline ones", async () => {
   const hostIds = new Set<string | undefined>();
   const sdk = makeSdk({
@@ -1276,4 +1341,459 @@ test("ignores Keychain overrides while a machine reports Claude Code healthy", a
   const claude = snapshot.providers.find((provider) => provider.id === "claudeCode")!;
   assert.equal(claude.accountEmail, "a@example.com");
   assert.equal(claude.planLabel, "Max");
+});
+
+test("characterizes formatResetTime for null, invalid, and ISO timestamps with locale", () => {
+  assert.equal(formatResetTime(null), "Reset unavailable");
+  assert.equal(formatResetTime(null, "en-US"), "Reset unavailable");
+  assert.equal(formatResetTime("", "en-US"), "Reset unavailable");
+  assert.equal(formatResetTime("not-a-date", "en-US"), "Reset unavailable");
+
+  // Local-time ISO string without offset is timezone-independent.
+  assert.equal(formatResetTime("2026-08-17T14:05:00", "en-US"), "Resets Mon 2:05 PM");
+
+  // UTC ISO string matches Intl.DateTimeFormat short weekday + numeric hour + 2-digit minute.
+  const utcIso = "2026-08-17T00:44:00.000Z";
+  const expectedUtc = `Resets ${new Intl.DateTimeFormat("en-US", {
+    weekday: "short",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(utcIso))}`;
+  assert.equal(formatResetTime(utcIso, "en-US"), expectedUtc);
+});
+
+test("characterizes sidebarUsageWindows classification by kind and label fallback", () => {
+  const byKind: ProviderUsage = {
+    id: "codex",
+    name: "Codex",
+    status: "ok",
+    accountEmail: null,
+    planLabel: "Plus",
+    message: null,
+    windows: [
+      {
+        label: "Burst quota",
+        usedPercent: 41,
+        barPercent: 41,
+        resetsAt: null,
+        cost: null,
+        kind: "five-hour",
+      },
+      {
+        label: "Rolling quota",
+        usedPercent: 18,
+        barPercent: 18,
+        resetsAt: null,
+        cost: null,
+        kind: "weekly",
+      },
+      {
+        label: "Custom quota",
+        usedPercent: 90,
+        barPercent: 90,
+        resetsAt: null,
+        cost: null,
+        kind: "custom",
+      },
+    ],
+  };
+  const kindResult = sidebarUsageWindows(byKind);
+  assert.equal(kindResult.fiveHour?.label, "Burst quota");
+  assert.equal(kindResult.weekly?.label, "Rolling quota");
+
+  const nonMatchingKind: ProviderUsage = {
+    ...byKind,
+    windows: [
+      {
+        label: "Daily quota",
+        usedPercent: 25,
+        barPercent: 25,
+        resetsAt: null,
+        cost: null,
+        kind: "daily",
+      },
+      {
+        label: "Plan usage",
+        usedPercent: 60,
+        barPercent: 60,
+        resetsAt: null,
+        cost: null,
+      },
+    ],
+  };
+  assert.deepEqual(sidebarUsageWindows(nonMatchingKind), {
+    fiveHour: null,
+    weekly: null,
+  });
+
+  // Label fallback without kind across label variants (picks first match for standard providers).
+  const byLabel: ProviderUsage = {
+    ...byKind,
+    windows: [
+      {
+        label: "Current session",
+        usedPercent: 22,
+        barPercent: 22,
+        resetsAt: null,
+        cost: null,
+      },
+      {
+        label: "5-hour limit",
+        usedPercent: 88,
+        barPercent: 88,
+        resetsAt: null,
+        cost: null,
+      },
+      {
+        label: "7-day quota",
+        usedPercent: 15,
+        barPercent: 15,
+        resetsAt: null,
+        cost: null,
+      },
+      {
+        label: "Weekly limit",
+        usedPercent: 75,
+        barPercent: 75,
+        resetsAt: null,
+        cost: null,
+      },
+    ],
+  };
+  const labelResult = sidebarUsageWindows(byLabel);
+  assert.equal(labelResult.fiveHour?.label, "Current session");
+  assert.equal(labelResult.weekly?.label, "7-day quota");
+
+  // Antigravity omits kind and relies on label fallback, selecting the highest usedPercent per bucket.
+  const antigravity = normalizeAntigravityOutput({
+    groups: [
+      {
+        name: "Gemini Models",
+        windows: [
+          { label: "5h", remaining_fraction: 0.8 },
+          { label: "weekly", remaining_fraction: 0.4 },
+        ],
+      },
+      {
+        name: "Claude and GPT models",
+        windows: [
+          { label: "5h", remaining_fraction: 0.25 },
+          { label: "weekly", remaining_fraction: 0.9 },
+        ],
+      },
+    ],
+  });
+  assert.ok(antigravity.windows.every((window) => window.kind === undefined));
+  const antigravityResult = sidebarUsageWindows(antigravity);
+  assert.equal(antigravityResult.fiveHour?.label, "Claude/GPT: 5-hour limit");
+  assert.equal(antigravityResult.fiveHour?.usedPercent, 75);
+  assert.equal(antigravityResult.weekly?.label, "Gemini: Weekly limit");
+  assert.equal(antigravityResult.weekly?.usedPercent, 60);
+});
+
+test("classifies usage window kind from explicit kind or label fallback", () => {
+  // Explicit kind takes precedence over label text.
+  assert.equal(
+    classifyUsageWindowKind({ label: "Plan usage", kind: "five-hour" }),
+    "five-hour",
+  );
+  assert.equal(
+    classifyUsageWindowKind({ label: "Plan usage", kind: "weekly" }),
+    "weekly",
+  );
+  assert.equal(
+    classifyUsageWindowKind({ label: "5-hour limit", kind: "daily" }),
+    "other",
+  );
+  assert.equal(
+    classifyUsageWindowKind({ label: "Weekly limit", kind: "custom" }),
+    "other",
+  );
+  assert.equal(
+    classifyUsageWindowKind({ label: "Weekly limit", kind: "daily" }),
+    "other",
+  );
+  assert.equal(
+    classifyUsageWindowKind({ label: "5-hour limit", kind: "custom" }),
+    "other",
+  );
+
+  // Undefined kind falls back to five-hour label patterns.
+  assert.equal(classifyUsageWindowKind({ label: "Five-hour limit" }), "five-hour");
+  assert.equal(classifyUsageWindowKind({ label: "5-hour limit" }), "five-hour");
+  assert.equal(classifyUsageWindowKind({ label: "5 hour" }), "five-hour");
+  assert.equal(classifyUsageWindowKind({ label: "Current session" }), "five-hour");
+
+  // Undefined kind falls back to weekly label patterns.
+  assert.equal(classifyUsageWindowKind({ label: "Weekly limit" }), "weekly");
+  assert.equal(classifyUsageWindowKind({ label: "7-day" }), "weekly");
+  assert.equal(classifyUsageWindowKind({ label: "7 day" }), "weekly");
+  assert.equal(classifyUsageWindowKind({ label: "Seven day" }), "weekly");
+
+  // Unmatched label with undefined kind maps to other.
+  assert.equal(classifyUsageWindowKind({ label: "Plan usage" }), "other");
+});
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const FORTY_EIGHT_HOURS_MS = 48 * HOUR_MS;
+const LOCAL_RESET_ISO = "2026-08-17T14:05:00";
+const LOCAL_RESET_MS = Date.parse(LOCAL_RESET_ISO);
+
+test("formats five-hour windows as relative hours and minutes regardless of duration", () => {
+  // Explicit kind takes precedence over label.
+  assert.equal(
+    formatResetTime(
+      { label: "Plan usage", kind: "five-hour", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - (3 * HOUR_MS + 45 * MINUTE_MS),
+    ),
+    "Resets in 3h 45m",
+  );
+  // Label fallback without kind (including Antigravity labels).
+  assert.equal(
+    formatResetTime(
+      { label: "Gemini: 5-hour limit", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - (2 * HOUR_MS),
+    ),
+    "Resets in 2h 0m",
+  );
+  // Hours === 0 omits the hours component.
+  assert.equal(
+    formatResetTime(
+      { label: "Current session", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - 42 * MINUTE_MS,
+    ),
+    "Resets in 42m",
+  );
+  // Sub-minute positive diff and non-positive diff clamp/floor to 0m.
+  assert.equal(
+    formatResetTime(
+      { label: "Five-hour limit", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - (MINUTE_MS - 1),
+    ),
+    "Resets in 0m",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Five-hour limit", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS,
+    ),
+    "Resets in 0m",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Five-hour limit", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS + 5 * MINUTE_MS,
+    ),
+    "Resets in 0m",
+  );
+  // Still relative even when diffMs >= 48h.
+  assert.equal(
+    formatResetTime(
+      { label: "Five-hour limit", kind: "five-hour", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - FORTY_EIGHT_HOURS_MS,
+    ),
+    "Resets in 48h 0m",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Claude/GPT: 5-hour limit", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - (50 * HOUR_MS + 15 * MINUTE_MS),
+    ),
+    "Resets in 50h 15m",
+  );
+});
+
+test("formats weekly windows as relative under 48h and legacy date at or above 48h", () => {
+  // 48h - 1ms floors to 47h 59m (no 48h 0m rounding artifact).
+  assert.equal(
+    formatResetTime(
+      { label: "Rolling quota", kind: "weekly", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - (FORTY_EIGHT_HOURS_MS - 1),
+    ),
+    "Resets in 47h 59m",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Gemini: Weekly limit", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - (FORTY_EIGHT_HOURS_MS - 1),
+    ),
+    "Resets in 47h 59m",
+  );
+  // Exact 48h and > 48h use legacy Intl.DateTimeFormat.
+  assert.equal(
+    formatResetTime(
+      { label: "Weekly limit", kind: "weekly", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - FORTY_EIGHT_HOURS_MS,
+    ),
+    "Resets Mon 2:05 PM",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "7-day quota", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS - (FORTY_EIGHT_HOURS_MS + HOUR_MS),
+    ),
+    "Resets Mon 2:05 PM",
+  );
+  // Non-positive diffMs clamps to 0m.
+  assert.equal(
+    formatResetTime(
+      { label: "Weekly limit", kind: "weekly", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS,
+    ),
+    "Resets in 0m",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Weekly limit", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      LOCAL_RESET_MS + 10 * MINUTE_MS,
+    ),
+    "Resets in 0m",
+  );
+});
+
+test("formats non-five-hour/weekly windows and raw ISO strings with legacy date format", () => {
+  const twoHoursBefore = LOCAL_RESET_MS - 2 * HOUR_MS;
+  assert.equal(
+    formatResetTime(
+      { label: "5-hour limit", kind: "daily", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      twoHoursBefore,
+    ),
+    "Resets Mon 2:05 PM",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Weekly limit", kind: "custom", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      twoHoursBefore,
+    ),
+    "Resets Mon 2:05 PM",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Plan usage", resetsAt: LOCAL_RESET_ISO },
+      "en-US",
+      twoHoursBefore,
+    ),
+    "Resets Mon 2:05 PM",
+  );
+  assert.equal(
+    formatResetTime(LOCAL_RESET_ISO, "en-US", twoHoursBefore),
+    "Resets Mon 2:05 PM",
+  );
+  assert.equal(
+    formatResetTime(LOCAL_RESET_ISO, "en-US"),
+    "Resets Mon 2:05 PM",
+  );
+});
+
+test("returns Reset unavailable for null or invalid resetsAt both raw and in windows", () => {
+  assert.equal(formatResetTime(null, "en-US", LOCAL_RESET_MS), "Reset unavailable");
+  assert.equal(formatResetTime("not-a-date", "en-US", LOCAL_RESET_MS), "Reset unavailable");
+  assert.equal(
+    formatResetTime(
+      { label: "Five-hour limit", kind: "five-hour", resetsAt: null },
+      "en-US",
+      LOCAL_RESET_MS,
+    ),
+    "Reset unavailable",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Five-hour limit", kind: "five-hour", resetsAt: "not-a-date" },
+      "en-US",
+      LOCAL_RESET_MS,
+    ),
+    "Reset unavailable",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Weekly limit", kind: "weekly", resetsAt: null },
+      "en-US",
+      LOCAL_RESET_MS,
+    ),
+    "Reset unavailable",
+  );
+  assert.equal(
+    formatResetTime(
+      { label: "Weekly limit", kind: "weekly", resetsAt: "" },
+      "en-US",
+      LOCAL_RESET_MS,
+    ),
+    "Reset unavailable",
+  );
+});
+
+test("drops a last-known extra window whose reset has already passed", () => {
+  const nowMs = Date.parse("2026-11-23T10:00:00.000Z");
+  const base = providerWithFable();
+  const stale = {
+    label: "Monthly",
+    usedPercent: 25,
+    barPercent: 25,
+    resetsAt: "2026-11-08T17:04:24.000Z",
+    cost: null,
+  };
+  const live = {
+    label: "Monthly limit",
+    usedPercent: 0,
+    barPercent: 0,
+    resetsAt: "2026-12-08T17:04:24.000Z",
+    cost: null,
+  };
+
+  const merged = mergeLastKnownWindows(
+    { ...base, windows: [...base.windows, live] },
+    { ...base, windows: [...base.windows, stale] },
+    nowMs,
+  );
+
+  assert.deepEqual(
+    merged.windows.map((window) => window.label),
+    ["Current session", "Weekly limit", "Fable", "Monthly limit"],
+  );
+});
+
+test("keeps a last-known extra window that has not reset yet", () => {
+  const nowMs = Date.parse("2026-11-23T10:00:00.000Z");
+  const base = providerWithFable();
+  const pending = {
+    label: "Monthly limit",
+    usedPercent: 25,
+    barPercent: 25,
+    resetsAt: "2026-12-08T17:04:24.000Z",
+    cost: null,
+  };
+  const weekly = sidebarUsageWindows(base).weekly!;
+
+  const merged = mergeLastKnownWindows(
+    { ...base, windows: [weekly] },
+    { ...base, windows: [...base.windows, pending] },
+    nowMs,
+  );
+
+  assert.deepEqual(
+    merged.windows.map((window) => [window.label, window.usedPercent]),
+    [
+      ["Current session", 39],
+      ["Weekly limit", 21],
+      ["Fable", 21],
+      ["Monthly limit", 25],
+    ],
+  );
 });

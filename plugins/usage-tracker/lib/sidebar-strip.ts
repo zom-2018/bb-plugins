@@ -409,7 +409,7 @@ function detailWindowRow(
     element(
       "span",
       "usage-tracker-sidebar__reset",
-      window === null ? "No limit reported" : formatResetTime(window.resetsAt),
+      window === null ? "No limit reported" : formatResetTime(window),
     ),
   );
   if (window?.cost !== null && window?.cost !== undefined) {

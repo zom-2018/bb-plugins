@@ -23,6 +23,8 @@ const resetsResponseSchema = z
       .object({
         available: z.boolean().nullish(),
         resets_at: z.unknown().optional(),
+        weekly_resets_at: z.unknown().optional(),
+        weeklyResetsAt: z.unknown().optional(),
         expires_at: z.unknown().optional(),
         expiresAt: z.unknown().optional(),
       })
@@ -37,6 +39,8 @@ const resetsResponseSchema = z
                 resets_left: z.number().int().min(0).catch(0),
                 expires_at: z.unknown().optional(),
                 expiresAt: z.unknown().optional(),
+                ends_at: z.unknown().optional(),
+                endsAt: z.unknown().optional(),
               })
               .passthrough(),
           )
@@ -53,6 +57,39 @@ export interface ClaudeResetCreditsInfo {
   nextExpiresAt: string | null;
   credits: UsageResetCreditItem[];
   hasWeeklyReset: boolean;
+}
+
+export class ClaudeResetRateLimitError extends Error {
+  readonly status = 429;
+  readonly retryAfterMs: number | null;
+
+  constructor(retryAfterMs: number | null) {
+    super(
+      retryAfterMs === null
+        ? "Claude reset credits rate-limited (HTTP 429)"
+        : `Claude reset credits rate-limited (HTTP 429, retry after ${retryAfterMs}ms)`,
+    );
+    this.name = "ClaudeResetRateLimitError";
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+export function parseRetryAfterMs(
+  header: string | null,
+  nowMs: number = Date.now(),
+): number | null {
+  if (header === null) return null;
+  const trimmed = header.trim();
+  if (trimmed === "") return null;
+  if (/^\d+(?:\.\d+)?$/u.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) && seconds > 0
+      ? Math.round(seconds * 1000)
+      : null;
+  }
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isFinite(targetMs) || targetMs <= nowMs) return null;
+  return targetMs - nowMs;
 }
 
 /** Resets left on the account plus earliest future expiration date. Null when none. */
@@ -74,6 +111,8 @@ export function claudeResetInfo(
     const rawWeekly =
       parsed.data.juniper_tide?.expires_at ??
       parsed.data.juniper_tide?.expiresAt ??
+      parsed.data.juniper_tide?.weekly_resets_at ??
+      parsed.data.juniper_tide?.weeklyResetsAt ??
       parsed.data.juniper_tide?.resets_at;
     credits.push({
       expiresAt: parseFutureIsoTimestamp(rawWeekly, nowMs),
@@ -82,7 +121,8 @@ export function claudeResetInfo(
   }
   for (const grant of grants) {
     if (grant.resets_left <= 0) continue;
-    const rawGrant = grant.expires_at ?? grant.expiresAt;
+    const rawGrant =
+      grant.expires_at ?? grant.expiresAt ?? grant.ends_at ?? grant.endsAt;
     const expiresAt = parseFutureIsoTimestamp(rawGrant, nowMs);
     for (let i = 0; i < grant.resets_left; i++) {
       credits.push({ expiresAt, kind: "grant" });
@@ -125,6 +165,11 @@ export async function readClaudeResetCreditsInfo(
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     redirect: "error",
   });
+  if (response.status === 429) {
+    throw new ClaudeResetRateLimitError(
+      parseRetryAfterMs(response.headers.get("retry-after"), now),
+    );
+  }
   return response.ok ? claudeResetInfo(await response.json(), now) : null;
 }
 
@@ -132,5 +177,10 @@ export async function readClaudeResetCredits(
   fetchImpl: typeof fetch = fetch,
   now: number = Date.now(),
 ): Promise<number | null> {
-  return (await readClaudeResetCreditsInfo(fetchImpl, now))?.availableCount ?? null;
+  try {
+    return (await readClaudeResetCreditsInfo(fetchImpl, now))?.availableCount ?? null;
+  } catch (err) {
+    if (err instanceof ClaudeResetRateLimitError) return null;
+    throw err;
+  }
 }
