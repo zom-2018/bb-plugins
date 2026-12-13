@@ -14,6 +14,12 @@ import {
 } from "./lib/deepseek-balance.ts";
 import { loadUsageSnapshot } from "./lib/load-usage.ts";
 import { getCachedAntigravityUsage } from "./lib/antigravity-probe.ts";
+import {
+  DEFAULT_ULTRA_LIMIT_USD,
+  getCachedUltraLogs,
+  ultraEstimateWindow,
+  withUltraEstimate,
+} from "./lib/google-ai-ultra-estimate.ts";
 import { createResetActionGate, type ResetPrepareResult } from "./lib/reset-action-gate.ts";
 import { PROVIDER_IDS, withCodexResetCredits } from "./lib/usage.ts";
 import { createResetSources } from "./lib/reset-sources.ts";
@@ -241,6 +247,13 @@ export default function plugin(bb: BbPluginApi) {
       description: "Show Google Antigravity usage in the sidebar footer.",
       default: false,
     },
+    googleAiUltraLimitUsd: {
+      type: "string",
+      label: "Google AI Ultra in Pi: monthly limit, $",
+      description:
+        "Under Antigravity, an estimate of Pi's separate Google AI Ultra allowance from this machine's Pi session logs, at Gemini API prices. Google does not publish the limit; 183 is one user's measured cap.",
+      default: String(DEFAULT_ULTRA_LIMIT_USD),
+    },
     enableDeepSeek: {
       type: "boolean",
       label: "Enable DeepSeek",
@@ -327,7 +340,20 @@ export default function plugin(bb: BbPluginApi) {
           (provider) =>
             provider.id !== "antigravity" && provider.id !== "deepSeek",
         ),
-        ...(preferences.enableAntigravity ? [getCachedAntigravityUsage()] : []),
+        ...(preferences.enableAntigravity
+          ? [
+              withUltraEstimate(
+                getCachedAntigravityUsage(),
+                ultraEstimateWindow(
+                  getCachedUltraLogs(bb.server.experimental_dataDir),
+                  Number(preferences.googleAiUltraLimitUsd) > 0
+                    ? Number(preferences.googleAiUltraLimitUsd)
+                    : DEFAULT_ULTRA_LIMIT_USD,
+                  Date.now(),
+                ),
+              ),
+            ]
+          : []),
         ...(deepSeek === null ? [] : [deepSeek]),
       ];
       const codexIsAvailable =
