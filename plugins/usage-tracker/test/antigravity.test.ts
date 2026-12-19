@@ -8,6 +8,7 @@ import {
 } from "../lib/google-ai-ultra-estimate.ts";
 import { enabledSidebarProviderIds } from "../lib/preferences.ts";
 import {
+  mergeLastKnownWindows,
   sidebarUsageDetailRows,
   sidebarUsagePrimarySummary,
 } from "../lib/sidebar-usage.ts";
@@ -161,4 +162,23 @@ test("adds the Ultra estimate under Antigravity only when Pi has used Ultra", ()
   assert.deepEqual(merged.windows.map((w) => w.label), ["Gemini: Weekly limit", "Pi AI Ultra (est. $6 of $183)"]);
   assert.equal(antigravity.windows.length, 1);
   assert.equal(sidebarUsagePrimarySummary(merged, "Weekly"), "0%");
+});
+
+test("does not keep an older Ultra estimate row when its label changes", () => {
+  const antigravity = normalizeAntigravityOutput({
+    groups: [{ name: "Gemini Models", windows: [{ label: "weekly", remaining_fraction: 1 }] }],
+  });
+  const previous = withUltraEstimate(
+    antigravity,
+    ultraEstimateWindow([parseUltraSessionText(ultraLine(T0))], 183, T0),
+  );
+  const current = withUltraEstimate(
+    antigravity,
+    ultraEstimateWindow([parseUltraSessionText([ultraLine(T0), ultraLine(T0 + DAY)].join("\n"))], 183, T0 + DAY),
+  );
+  const merged = mergeLastKnownWindows(current, previous, T0 + DAY);
+  assert.deepEqual(merged.windows.map((w) => w.label), [
+    "Gemini: Weekly limit",
+    "Pi AI Ultra (est. $12 of $183)",
+  ]);
 });

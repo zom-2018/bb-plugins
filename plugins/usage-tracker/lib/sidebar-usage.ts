@@ -410,6 +410,12 @@ export function mergeLastKnownWindows(
         : current;
     return withLastKnownResetCredits(withBalance, previous);
   }
+  // Antigravity reports all quota windows in one probe, so a healthy read is
+  // complete: carrying old windows over by label would pile up past Ultra
+  // estimates, whose label embeds the changing dollar amount.
+  if (current.id === "antigravity" && current.status === "ok" && current.windows.length > 0) {
+    return withLastKnownResetCredits(current, previous);
+  }
 
   const currentPair = sidebarUsageWindows(current);
   const previousPair = sidebarUsageWindows(previous);
