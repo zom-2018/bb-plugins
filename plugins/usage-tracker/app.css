@@ -67,12 +67,6 @@
   flex-wrap: nowrap;
 }
 
-[data-sidebar="footer"]
-  [data-sidebar="menu"]:has(> .usage-tracker-sidebar)
-  > *:not(.usage-tracker-sidebar) {
-  flex: none;
-}
-
 /* Containing block for the details card; bb already sets this, asserted so the
  * card cannot escape to the viewport if that ever changes. */
 [data-sidebar="footer"]:has(.usage-tracker-sidebar) {
