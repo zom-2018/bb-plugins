@@ -109,7 +109,7 @@ export function createResetSources(bb: Pick<BbPluginApi, "hosts" | "sdk">) {
               availableCount: result.availableCount,
               nextExpiresAt: result.nextExpiresAt ?? null,
               ...(result.credits !== undefined ? { credits: result.credits } : {}),
-              canConsume: true,
+              canConsume: result.canConsume ?? true,
               hostId,
             };
       }, CODEX_RESET_CACHE_MS);

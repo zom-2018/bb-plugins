@@ -1797,3 +1797,62 @@ test("keeps a last-known extra window that has not reset yet", () => {
     ],
   );
 });
+
+test("uses the host working Codex login when BB reports that host Codex expired", async () => {
+  const calls: string[] = [];
+  const sdk = makeSdk({
+    hosts: {
+      async list() {
+        return [
+          { id: "host_mac", name: "Mac", status: "connected", lastSeenAt: 100 },
+          { id: "host_nuc", name: "NUC", status: "connected", lastSeenAt: 200 },
+        ];
+      },
+    },
+    system: {
+      async usageLimits(args) {
+        return args?.hostId === "host_mac"
+          ? { codex: { status: "expired" as const } }
+          : codexReading("account-a@example.com", 55);
+      },
+    },
+  });
+  const snapshot = await loadUsageSnapshot(
+    sdk,
+    new Date(),
+    Promise.resolve({}),
+    Promise.resolve([]),
+    async (hostId) => {
+      calls.push(hostId);
+      return hostId === "host_mac"
+        ? {
+            status: "ok" as const,
+            accountEmail: "account-b@example.com",
+            planLabel: "Self_serve_business_prolite",
+            windows: [
+              {
+                label: "Weekly limit",
+                usedPercent: 100,
+                resetsAt: "2026-12-22T19:42:42.000Z",
+                kind: "weekly" as const,
+              },
+            ],
+          }
+        : null;
+    },
+  );
+  const codex = snapshot.providers.find((provider) => provider.id === "codex")!;
+  assert.deepEqual(
+    codex.accounts?.map((account) => [
+      account.label,
+      account.accountEmail,
+      account.windows[0]?.usedPercent,
+    ]),
+    [
+      ["NUC", "account-a@example.com", 55],
+      ["Mac", "account-b@example.com", 100],
+    ],
+  );
+  assert.equal(codex.accountEmail, "account-a@example.com");
+  assert.deepEqual(calls, ["host_mac"]);
+});

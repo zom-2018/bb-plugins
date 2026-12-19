@@ -164,3 +164,39 @@ test("resetSources persists Claude resets across restart when upstream returns 4
     readOnly: true,
   });
 });
+
+test("marks host Codex resets read-only when that host cannot consume them", async () => {
+  process.env.CLAUDE_CONFIG_DIR = mkdtempSync(path.join(tmpdir(), "claude-"));
+  const bb = {
+    sdk: { hosts: { list: async () => [{ id: "h_mac", name: "Mac", status: "connected" }] } },
+    hosts: {
+      experimental_client: () => ({
+        call: async () => ({
+          availableCount: 1,
+          accountEmail: "b@x.io",
+          nextExpiresAt: null,
+          credits: [],
+          canConsume: false,
+        }),
+      }),
+    },
+  } as never;
+  const base = normalizeUsage(
+    { codex: { status: "ok", accountEmail: "a@x.io", planLabel: null, windows: [] } },
+    { id: null, name: null },
+    new Date(0),
+  );
+  const codex = base.providers.find((provider) => provider.id === "codex")!;
+  const snapshot = {
+    ...base,
+    providers: [{ ...codex, accounts: [account("a@x.io"), account("b@x.io")] }],
+  };
+  const result = await createResetSources(bb).apply(snapshot);
+  assert.deepEqual(
+    result.providers[0]!.accounts?.map((row) => row.resetCredits),
+    [
+      null,
+      { availableCount: 1, nextExpiresAt: null, credits: [], hostId: "h_mac", readOnly: true },
+    ],
+  );
+});

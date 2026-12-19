@@ -23,6 +23,7 @@ import {
 import { createResetActionGate, type ResetPrepareResult } from "./lib/reset-action-gate.ts";
 import { PROVIDER_IDS, withCodexResetCredits } from "./lib/usage.ts";
 import { createResetSources } from "./lib/reset-sources.ts";
+import { hostContract } from "./lib/host-contract.ts";
 import { applyOpenCodeGoUsage, createOpenCodeGoReader } from "./lib/opencode-go-usage.ts";
 import {
   loadPoolAccountRecords,
@@ -285,6 +286,7 @@ export default function plugin(bb: BbPluginApi) {
   });
 
   const resetSources = createResetSources(bb);
+  const hostClient = bb.hosts.experimental_client({ contract: hostContract });
   const readOpenCodeGo = createOpenCodeGoReader();
   const resetGate = createResetActionGate(async (idempotencyKey, target) => {
     if (target.hostId != null && target.hostId !== "") {
@@ -323,6 +325,13 @@ export default function plugin(bb: BbPluginApi) {
                 "claude-code": usage,
               })),
           routedAccounts,
+          async (hostId) => {
+            const result = await hostClient.call("readCodexUsage", null, {
+              hostId,
+              signal: AbortSignal.timeout(8_000),
+            });
+            return result.usage;
+          },
         ),
         preferences.enableDeepSeek
           ? loadDeepSeekProvider({

@@ -16,6 +16,7 @@ import {
   type ProviderId,
   type ProviderUsage,
   type RawProviderId,
+  type RawProviderUsage,
   type RawUsageResponse,
   type UsageSnapshot,
 } from "./usage.ts";
@@ -76,11 +77,16 @@ async function connectedHosts(sdk: UsageSdk): Promise<UsageSource["host"][]> {
   }
 }
 
+export type HostCodexUsageFallback = (
+  hostId: string,
+) => Promise<RawProviderUsage | null>;
+
 export async function loadUsageSnapshot(
   sdk: UsageSdk,
   fetchedAt = new Date(),
   overrides: Promise<RawUsageResponse> = Promise.resolve({}),
   poolAccounts: Promise<PoolAccountRecord[]> = loadPoolAccountRecords(),
+  hostCodexFallback?: HostCodexUsageFallback,
 ): Promise<UsageSnapshot> {
   const plugins = sdk.plugins;
   const [hosts, overridden, pooled, routedAccounts] = await Promise.all([
@@ -91,10 +97,23 @@ export async function loadUsageSnapshot(
   ]);
   const readings = await Promise.all(
     hosts.map(async (host) => {
-      const response = await withTimeout(
+      let response = await withTimeout(
         loadRawUsage(sdk, host.id),
         HOST_USAGE_TIMEOUT_MS,
       ).catch(() => null);
+      if (
+        host.id !== null &&
+        hostCodexFallback !== undefined &&
+        response?.codex?.status !== "ok"
+      ) {
+        // BB reports a host Codex login expired once its CLI token lapsed,
+        // while Pi on that machine may still hold the working login.
+        const usage = await withTimeout(
+          hostCodexFallback(host.id),
+          HOST_USAGE_TIMEOUT_MS,
+        ).catch(() => null);
+        if (usage !== null) response = { ...(response ?? {}), codex: usage };
+      }
       return response === null ? null : { host, response };
     }),
   );
